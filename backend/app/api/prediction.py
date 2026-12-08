@@ -9,6 +9,7 @@ from app.schemas.prediction import UnifiedPredictionResponse, PredictionSequence
 from app.services.auth_service import get_current_user
 from app.services.prediction_service import PredictionService
 from app.ml.model_registry import model_registry
+from app.config import settings
 
 router = APIRouter(prefix="/api/predictions", tags=["Predictions"])
 
@@ -45,6 +46,17 @@ def get_model_availability(
 ):
     profile = db.query(Profile).filter(Profile.user_id == current_user.id).first()
     dtype = normalize_diabetes_type(profile.diabetes_type if profile else "unknown")
+    if settings.ML_MODEL_TYPE.lower() == "baseline":
+        return {
+            "diabetes_type": dtype,
+            "routing": "lightweight_baseline",
+            "models": {
+                "baseline": {
+                    "status": "available",
+                    "reason": "Lightweight statistical baseline is active. TFT/LSTM model loading is disabled in this deployment mode.",
+                }
+            },
+        }
     return model_registry.get_availability(dtype)
 
 
