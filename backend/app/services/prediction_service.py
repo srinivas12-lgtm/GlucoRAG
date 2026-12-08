@@ -13,6 +13,8 @@ from app.schemas.prediction import (
     UnifiedPredictionResponse,
 )
 from app.ml.model_registry import model_registry
+from app.ml.predictors import BaselinePredictor
+from app.config import settings
 from app.services.alert_service import AlertService
 
 SAFETY_DISCLAIMER = (
@@ -157,6 +159,70 @@ class PredictionService:
         history_timestamps: List[str] = [
             ts for ts in (validation.get("timestamps") or []) if ts is not None
         ]
+
+        # Lightweight mode for memory-constrained deployments (e.g. Render free).
+        # This deliberately bypasses TFT/LSTM model initialization and uses only
+        # the statistical baseline predictor.
+        if settings.ML_MODEL_TYPE.lower() == "baseline":
+            raw_predictions = BaselinePredictor().predict(
+                history_vals,
+                horizon_minutes=horizon_minutes,
+            )
+            baseline_points = [
+                ModelPredictionPoint(
+                    minutes=p["minutes"],
+                    timestamp=(base_ts + datetime.timedelta(minutes=p["minutes"])).isoformat(),
+                    value=p["value"],
+                    lower=p.get("lower"),
+                    upper=p.get("upper"),
+                )
+                for p in raw_predictions
+            ]
+
+            if baseline_points and current_glucose is not None:
+                db_pred = GlucosePrediction(
+                    user_id=user_id,
+                    current_value=current_glucose,
+                    horizon_minutes=horizon_minutes,
+                    model_type="baseline_statistical",
+                    predictions_data=[pt.model_dump() for pt in baseline_points],
+                    generated_at=now,
+                )
+                db.add(db_pred)
+                db.commit()
+                AlertService.check_and_create_alerts(
+                    user_id,
+                    current_glucose,
+                    baseline_points[-1].value,
+                    db,
+                    horizon_minutes=baseline_points[-1].minutes,
+                )
+
+            return UnifiedPredictionResponse(
+                diabetes_type=dtype,
+                prediction_status="available" if baseline_points else "unavailable",
+                active_model="baseline_statistical" if baseline_points else None,
+                unit="mg/dL",
+                current_glucose=current_glucose,
+                trend=trend,
+                models={
+                    "baseline": ModelPredictionBranch(
+                        status="available" if baseline_points else "unavailable",
+                        reason="Lightweight statistical baseline; TFT/LSTM inference is disabled in this deployment mode.",
+                        model_name="baseline_statistical",
+                        predictions=baseline_points,
+                    )
+                },
+                ensemble=EnsembleBranch(
+                    status="not_configured",
+                    reason="Ensemble inference is disabled in lightweight hosting mode.",
+                    predictions=[],
+                ),
+                generated_at=now,
+                prediction_horizon_minutes=horizon_minutes,
+                disclaimer=SAFETY_DISCLAIMER,
+                data_validation={k: v for k, v in validation.items() if k not in ("values", "timestamps")},
+            )
 
         # Case 3: Type 1 -> route exclusively to Type 1 TFT + Type 1 LSTM
         if dtype == "type_1":
