@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import logging
+import threading
 from contextlib import asynccontextmanager
 from typing import Set
 
@@ -150,6 +151,10 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
+    # Pre-warm ML models in background so first forecast does not stall
+    from app.ml.model_registry import model_registry
+    threading.Thread(target=model_registry.warm_all, daemon=True).start()
+
     # Start CGM background simulation task
     sim_task = asyncio.create_task(cgm_background_simulator())
     yield
@@ -174,10 +179,11 @@ app = FastAPI(
 # CORS
 cors_origins = settings.get_cors_origins()
 use_wildcard = "*" in cors_origins
+default_origin_regex = r"^https://.*\.vercel\.app$|^http://(localhost|127\.0\.0\.1)(:\d+)?$"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[] if use_wildcard else cors_origins,
-    allow_origin_regex=".*" if use_wildcard else None,
+    allow_origin_regex=".*" if use_wildcard else default_origin_regex,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
